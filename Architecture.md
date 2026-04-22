@@ -604,70 +604,86 @@ sequenceDiagram
     participant C as Client
     participant API as API Handler
     participant PS as purchase.service
-    participant BG as Background Worker
     participant DB as PostgreSQL
 
-    Note over BG,DB: BG Worker chạy ngầm mỗi 10s:<br/>Tìm orders expired -> status=cancelled<br/>Update seats status=available
+    C->>API: POST /checkout {cart_items, idempotencyKey}
+    API->>PS: purchaseTickets()
 
-    C->>API: POST /checkout {cart_items, idempotency_key}
-    API->>PS: processCheckout(userId, eventId, body, key)
+    Note over PS, DB: 🟦 PHASE 1: READ & VALIDATE (NO TRANSACTION)
+    
+    opt Has Idempotency Key
+        PS->>DB: INSERT INTO idempotency_keys (ON CONFLICT DO NOTHING)
+        alt Key exists
+            PS->>DB: SELECT existing key
+            PS-->>C: Return cached response / Throw Processing/Conflict
+        end
+    end
 
-    Note over PS,DB: --- PHASE 1: READ & VALIDATE (NO TRANSACTION) ---
-    PS->>DB: Check Idempotency (Nếu có trả về luôn data cũ)
-    PS->>DB: Validate User (active) & Event (published, sales_window)
-    PS->>DB: Get current Cart state & Calculate Price (Trust DB)
+    PS->>DB: SELECT user (Validate active & role)
+    PS->>DB: SELECT event (Validate published)
+    PS->>DB: SELECT eventShows (Validate shows exist)
+    Note over PS: Parse & Group cart_items (Assigned vs GA)<br/>Check duplicate seats in request
 
-    Note over PS,DB: --- PHASE 2: CRITICAL PATH (SHORT TRANSACTION) ---
+    Note over PS, DB: 🟥 PHASE 2: CRITICAL PATH (SHORT TRANSACTION)
     PS->>DB: BEGIN TRANSACTION
 
-    PS->>DB: Check per-user ticket limit (COUNT existing non-expired tickets)
+    %% Cart Replacement
+    PS->>DB: SELECT existing pending order FOR UPDATE (Limit 1)
+    opt User has old pending order
+        PS->>DB: UPDATE seats SET status='available' (Release old seats)
+        PS->>DB: DELETE FROM order_items
+    end
 
-    Note over PS,DB: 1. Lock ghế chỉ định (Assigned)
-    PS->>DB: SELECT id FROM seats WHERE id IN (...) AND status='available' FOR UPDATE
-    Note over PS: Báo lỗi ngay nếu số lượng select được < số lượng yêu cầu (có người hẫng tay trên)
+    %% Limit Check
+    PS->>DB: SELECT COUNT(paid tickets) for user
+    Note over PS: Throw if (paid + requested) > maxTicketsPerUser
 
-    Note over PS,DB: 2. Grab vé GA (Pre-generated rows)
-    PS->>DB: SELECT id FROM tickets WHERE event_id=X AND type='GA' AND status='available' LIMIT N FOR UPDATE SKIP LOCKED
-    Note over PS: Báo lỗi nếu thiếu vé GA (hết vé)
+    %% Lock Assigned Seats
+    opt Has Assigned Seats
+        PS->>DB: SELECT seats + sections WHERE status='available' FOR UPDATE
+        Note over PS: Throw if locked seats < requested seats
+        Note over PS: Calculate Assigned Total Price
+    end
 
-    Note over PS,DB: 3. Cập nhật State
-    PS->>DB: UPDATE seats/tickets SET status='locked', expires_at = NOW() + 10 mins
-    PS->>DB: INSERT orders (status=pending, total_amount)
-    PS->>DB: INSERT order_items (mapping order với seats/tickets)
-    PS->>DB: Save Idempotency result
+    %% Grab GA Seats
+    opt Has GA Seats (Loop per section)
+        PS->>DB: SELECT seats + sections LIMIT N FOR UPDATE SKIP LOCKED
+        Note over PS: Throw if grabbed seats < requested N
+        Note over PS: Calculate GA Total Price
+    end
 
-    PS->>DB: COMMIT
+    %% State Update
+    PS->>DB: UPDATE seats SET status='locked', lockedBy=userId
+    
+    alt Had old pending order
+        PS->>DB: UPDATE orders SET totalAmount, expiresAt
+    else No pending order
+        PS->>DB: INSERT INTO orders (status='pending')
+    end
 
-    Note over PS,DB: --- PHASE 3: ASYNC (OPTIONAL) ---
-    PS->>DB: Generate Ticket Codes (Có thể làm trong TX hoặc làm async sau khi thanh toán xong)
+    %% Insert Items & Codes
+    Note over PS: Generate Ticket Codes (Hash)
+    PS->>DB: INSERT INTO order_items (seatId, ticketCode, priceSnapshot)
 
-    PS-->>API: { order_id, total_amount, expires_at, locked_items }
+    opt Has Idempotency Key
+        PS->>DB: UPDATE idempotency_keys SET status='completed', response
+    end
+
+    PS->>DB: COMMIT TRANSACTION
+
+    PS-->>API: { order_id, total_amount, expires_at, locked_items, is_appended }
     API-->>C: 200 OK
-```
 
-**Khi 2 requests đồng thời:**
-
-```mermaid
-sequenceDiagram
-    participant A as Transaction A
-    participant DB as PostgreSQL
-    participant B as Transaction B
-
-    A->>DB: BEGIN
-    B->>DB: BEGIN
-    A->>DB: SELECT ... FOR UPDATE (seat id=1)
-    Note over A,DB: Row locked by A
-    B->>DB: SELECT ... FOR UPDATE (seat id=1)
-    Note over B,DB: ⏳ BLOCKED (waiting for row lock)
-    A->>DB: UPDATE status='locked'
-    A->>DB: INSERT order + order_items
-    A->>DB: COMMIT
-    A-->>A: ← 200 OK
-
-    Note over B,DB: Row unlocked → B reads status='locked'
-    Note over B: count mismatch (≠ available)
-    B->>DB: ROLLBACK
-    B-->>B: ← 409 CART_CONFLICT
+    %% Error Handling
+    Note over PS, DB: 🟨 ERROR HANDLING
+    opt If Any Error Occurs
+        PS->>DB: ROLLBACK TRANSACTION (Auto by Drizzle)
+        opt Has Idempotency Key
+            PS->>DB: DELETE idempotency_key (Allow retry)
+        end
+        PS-->>API: Throw Custom Error
+        API-->>C: 4xx / 500 Error Response
+    end
 ```
 
 ### 4.2 Checkout (Payment)
