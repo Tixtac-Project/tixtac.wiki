@@ -597,8 +597,17 @@ _(Lưu ý: Output của các API như `GET /api/events/[id]` và `GET /api/stats
 
 ### 4.1 Purchase Flow — Hold Seats (Cart-based, Idempotent)
 
-Hệ thống sử dụng mô hình **Cart Replacement**: mỗi lần customer gửi request mua vé, toàn bộ giỏ hàng được so sánh với đơn hàng hiện có để thêm/bớt ghế.
+Hệ thống áp dụng mô hình **Cart Replacement** (Ghi đè giỏ hàng) nhằm đảm bảo mỗi khách hàng chỉ giữ duy nhất một đơn hàng ở trạng thái "Chờ thanh toán" (Pending) cho mỗi sự kiện. Quy trình được thiết kế để tối ưu hóa việc giải phóng ghế và chống đầu cơ vé (hoarding).
 
+#### **Cơ chế hoạt động chính:**
+Mỗi khi khách hàng gửi yêu cầu Checkout (`POST /api/events/[id]/checkout`), hệ thống không tạo thêm đơn hàng mới một cách mù quáng mà thực hiện quy trình **"Dọn dẹp - Cập nhật"** trong một Transaction ngắn:
+
+*   **Đồng bộ hóa trạng thái:** Hệ thống so sánh danh sách vé trong yêu cầu mới với đơn hàng `pending` hiện có của người dùng cho sự kiện đó.
+*   **Giải phóng vé cũ (Release):** Toàn bộ các ghế/vé đã được giữ (locked) từ yêu cầu trước đó sẽ được trả về trạng thái "Trống" (available) ngay lập tức. Các dòng dữ liệu chi tiết đơn hàng cũ (`order_items`) sẽ bị xóa bỏ.
+*   **Chiếm giữ vé mới (Locking):** Hệ thống thực hiện quy trình chiếm giữ các ghế mới dựa trên giỏ hàng hiện tại:
+    *   **Đối với ghế chỉ định (Assigned Seats):** Sử dụng `SELECT FOR UPDATE` để khóa cứng ID ghế, ngăn chặn xung đột.
+    *   **Đối với vé tự do (General Admission):** Sử dụng `SELECT FOR UPDATE SKIP LOCKED` kết hợp với kho vé đã tạo sẵn (Pre-generated rows) để chiếm giữ số lượng vé yêu cầu mà không gây nghẽn database (Row Lock Contention).
+*   **Tái sử dụng đơn hàng:** Nếu người dùng đã có đơn hàng `pending`, hệ thống sẽ cập nhật lại `total_amount` (tổng tiền) và `expires_at` (thời gian hết hạn) của chính đơn hàng đó thay vì tạo bản ghi mới. Nếu chưa có, một đơn hàng mới sẽ được khởi tạo.
 ```mermaid
 sequenceDiagram
     participant C as Client
