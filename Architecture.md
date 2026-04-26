@@ -597,17 +597,8 @@ _(Lưu ý: Output của các API như `GET /api/events/[id]` và `GET /api/stats
 
 ### 4.1 Purchase Flow — Hold Seats (Cart-based, Idempotent)
 
-Hệ thống áp dụng mô hình **Cart Replacement** (Ghi đè giỏ hàng) nhằm đảm bảo mỗi khách hàng chỉ giữ duy nhất một đơn hàng ở trạng thái "Chờ thanh toán" (Pending) cho mỗi sự kiện. Quy trình được thiết kế để tối ưu hóa việc giải phóng ghế và chống đầu cơ vé (hoarding).
+Hệ thống sử dụng mô hình **Cart Replacement**: mỗi lần customer gửi request mua vé, toàn bộ giỏ hàng được so sánh với đơn hàng hiện có để thêm/bớt ghế.
 
-#### **Cơ chế hoạt động chính:**
-Mỗi khi khách hàng gửi yêu cầu Checkout (`POST /api/events/[id]/checkout`), hệ thống không tạo thêm đơn hàng mới một cách mù quáng mà thực hiện quy trình **"Dọn dẹp - Cập nhật"** trong một Transaction ngắn:
-
-*   **Đồng bộ hóa trạng thái:** Hệ thống so sánh danh sách vé trong yêu cầu mới với đơn hàng `pending` hiện có của người dùng cho sự kiện đó.
-*   **Giải phóng vé cũ (Release):** Toàn bộ các ghế/vé đã được giữ (locked) từ yêu cầu trước đó sẽ được trả về trạng thái "Trống" (available) ngay lập tức. Các dòng dữ liệu chi tiết đơn hàng cũ (`order_items`) sẽ bị xóa bỏ.
-*   **Chiếm giữ vé mới (Locking):** Hệ thống thực hiện quy trình chiếm giữ các ghế mới dựa trên giỏ hàng hiện tại:
-    *   **Đối với ghế chỉ định (Assigned Seats):** Sử dụng `SELECT FOR UPDATE` để khóa cứng ID ghế, ngăn chặn xung đột.
-    *   **Đối với vé tự do (General Admission):** Sử dụng `SELECT FOR UPDATE SKIP LOCKED` kết hợp với kho vé đã tạo sẵn (Pre-generated rows) để chiếm giữ số lượng vé yêu cầu mà không gây nghẽn database (Row Lock Contention).
-*   **Tái sử dụng đơn hàng:** Nếu người dùng đã có đơn hàng `pending`, hệ thống sẽ cập nhật lại `total_amount` (tổng tiền) và `expires_at` (thời gian hết hạn) của chính đơn hàng đó thay vì tạo bản ghi mới. Nếu chưa có, một đơn hàng mới sẽ được khởi tạo.
 ```mermaid
 sequenceDiagram
     participant C as Client
@@ -619,7 +610,7 @@ sequenceDiagram
     API->>PS: purchaseTickets()
 
     Note over PS, DB: 🟦 PHASE 1: READ & VALIDATE (NO TRANSACTION)
-    
+
     opt Has Idempotency Key
         PS->>DB: INSERT INTO idempotency_keys (ON CONFLICT DO NOTHING)
         alt Key exists
@@ -663,7 +654,7 @@ sequenceDiagram
 
     %% State Update
     PS->>DB: UPDATE seats SET status='locked', lockedBy=userId
-    
+
     alt Had old pending order
         PS->>DB: UPDATE orders SET totalAmount, expiresAt
     else No pending order
@@ -680,6 +671,9 @@ sequenceDiagram
 
     PS->>DB: COMMIT TRANSACTION
 
+    Note over PS, MQ: 🟩 PHASE 3: SCHEDULE TIMEOUT (AFTER COMMIT)
+    PS->>MQ: publishOrderTimeout(orderId)<br/>Publish to tixtac.main / order-hold<br/>TTL = config.seatLockDuration
+
     PS-->>API: { order_id, total_amount, expires_at, locked_items, is_appended }
     API-->>C: 200 OK
 
@@ -693,6 +687,31 @@ sequenceDiagram
         PS-->>API: Throw Custom Error
         API-->>C: 4xx / 500 Error Response
     end
+```
+
+**Khi 2 requests đồng thời:**
+
+```mermaid
+sequenceDiagram
+    participant A as Transaction A
+    participant DB as PostgreSQL
+    participant B as Transaction B
+
+    A->>DB: BEGIN
+    B->>DB: BEGIN
+    A->>DB: SELECT ... FOR UPDATE (seat id=1)
+    Note over A,DB: Row locked by A
+    B->>DB: SELECT ... FOR UPDATE (seat id=1)
+    Note over B,DB: ⏳ BLOCKED (waiting for row lock)
+    A->>DB: UPDATE status='locked'
+    A->>DB: INSERT order + order_items
+    A->>DB: COMMIT
+    A-->>A: ← 200 OK
+
+    Note over B,DB: Row unlocked → B reads status='locked'
+    Note over B: count mismatch (≠ available)
+    B->>DB: ROLLBACK
+    B-->>B: ← 409 CART_CONFLICT
 ```
 
 ### 4.2 Checkout (Payment)
@@ -720,33 +739,68 @@ sequenceDiagram
 
 ### 4.3 Auto-Release — Message Queue
 
+Sử dụng CloudAMQP với cơ chế **Dead Letter Exchange (DLX)**. Không dùng `setTimeout` vì sẽ mất data nếu server restart.
+
 ```mermaid
 graph LR
-    subgraph Producer["Hold Seat (Producer)"]
-        P["purchase.service<br/>publish message"]
+    subgraph Producer["Hold Seat"]
+        P["purchase.service<br/>publishOrderTimeout(orderId)<br/>Payload: { orderId }"]
     end
 
     subgraph CloudAMQP["CloudAMQP (RabbitMQ)"]
-        EX["main-exchange<br/>(direct)"]
-        DQ["delay-queue<br/>TTL = 10 min<br/>DLX = main-exchange<br/>DLK = process"]
-        PQ["process-queue<br/>(consumer listens)"]
+        EX["tixtac.main<br/>(direct)"]
+        DQ["tixtac.order.delay<br/>x-message-ttl = seatLockDuration<br/>x-dead-letter-exchange = tixtac.release-dlx<br/>x-dead-letter-routing-key = release-task"]
+        DLX["tixtac.release-dlx<br/>(direct)"]
+        PQ["tixtac.order.release-process<br/>(consumer listens)"]
+        RQ["tixtac.order.release-process.retry<br/>x-message-ttl = 10s<br/>x-dead-letter-exchange = ''<br/>x-dead-letter-routing-key = tixtac.order.release-process"]
+        DLQ["tixtac.order.release-process.dlq<br/>(dead letter — manual inspection)"]
     end
 
-    subgraph Consumer["Worker (Consumer)"]
-        W["Check order status:<br/>pending → Release seats + SSE<br/>paid → Skip"]
+    subgraph Consumer["Worker (consumer.ts)"]
+        W["releaseExpiredOrder(orderId)<br/>1. status !== 'pending'? skip<br/>2. expiresAt > now? skip<br/>3. release seats → cancel order<br/>Error? retry ≤3x then DLQ<br/>Channel close? auto-restart + backoff"]
     end
 
-    P -->|"routing_key=delay"| EX
+    P -->|"routing_key=order-hold"| EX
     EX --> DQ
-    DQ -->|"10 min expires<br/>(dead-letter)"| PQ
+    DQ -->|"TTL expires<br/>(dead-letter)"| DLX
+    DLX -->|"routing_key=release-task"| PQ
     PQ -->|"consume"| W
+    W -->|"system error<br/>(retry < 3)"| RQ
+    RQ -->|"10s delay<br/>(dead-letter)"| PQ
+    W -->|"max retries<br/>(≥ 3)"| DLQ
 ```
 
-Sử dụng CloudAMQP với cơ chế **Dead Letter Exchange (DLX)**. Không dùng `setTimeout` vì sẽ mất data nếu server restart.
+**Topology chi tiết:**
 
-- **Hold Queue:** Không có consumer. Cấu hình `x-message-ttl: 600000` (10 phút) và `x-dead-letter-exchange: release_exchange`.
-- **Release Queue:** Bind với `release_exchange`. Worker (Consumer) luôn lắng nghe queue này.
-- **Flow:** Message gửi vào Hold Queue → Nằm im 10 phút → Chết (Expired) → Bị thảy sang Release Queue → Worker nhặt được → Check DB (Nếu Order vẫn `pending`)→ Hủy order, update ghế về `available`, bắn SSE update.
+| Thành phần                           | Loại              | Mô tả                                                                         |
+| ------------------------------------ | ----------------- | ----------------------------------------------------------------------------- |
+| `tixtac.main`                        | Exchange (direct) | Nhận message từ publisher                                                     |
+| `tixtac.release-dlx`                 | Exchange (direct) | Dead-letter exchange cho delay queue                                          |
+| `tixtac.order.delay`                 | Queue             | Delay queue, TTL = `config.seatLockDuration` giây, DLX → `tixtac.release-dlx` |
+| `tixtac.order.release-process`       | Queue             | Queue xử lý chính, consumer lắng nghe                                         |
+| `tixtac.order.release-process.retry` | Queue             | Retry queue, TTL = 10s, dead-letter quay lại `tixtac.order.release-process`   |
+| `tixtac.order.release-process.dlq`   | Queue             | Dead Letter Queue — message lỗi sau 3 lần retry, cần xử lý thủ công           |
+
+**Flow xử lý:**
+
+1. **Publish:** `purchase.service` gọi `publishOrderTimeout(orderId)` → gửi message `{ orderId }` vào `tixtac.main` với routing key `order-hold`.
+2. **Delay:** Message nằm trong `tixtac.order.delay` trong `seatLockDuration` giây (mặc định 600s = 10 phút).
+3. **Dead-letter:** Khi TTL hết hạn, message được chuyển qua `tixtac.release-dlx` với routing key `release-task` → đến `tixtac.order.release-process`.
+4. **Consume:** Worker gọi `orderService.releaseExpiredOrder(orderId)`:
+   - Nếu order không tồn tại hoặc `status !== 'pending'` → bỏ qua (idempotent).
+   - Nếu `expiresAt > now` (message đến sớm do re-publish khi cart thay đổi) → bỏ qua.
+   - Nếu `status = 'pending'` và `expiresAt <= now` → release ghế (`locked` → `available`), hủy order (`pending` → `cancelled`).
+5. **Retry:** Nếu có lỗi hệ thống (DB down, network), message được gửi vào `tixtac.order.release-process.retry` với header `x-retry` tăng dần. Sau 10s, message quay lại `tixtac.order.release-process`. Tối đa 3 lần retry.
+6. **DLQ:** Sau 3 lần retry thất bại, message được đưa vào `tixtac.order.release-process.dlq` để kiểm tra thủ công.
+7. **Auto-restart:** Nếu channel đóng, worker tự động reconnect với exponential backoff (max 30s).
+
+**Payload message (đơn giản hóa):**
+
+```json
+{ "orderId": 123 }
+```
+
+Chỉ chứa `orderId` — consumer tự tra DB để lấy thông tin mới nhất, tránh stale data từ message cũ khi cart bị thay thế và re-publish timeout.
 
 ---
 
@@ -1088,7 +1142,12 @@ Tất cả API Routes bắt buộc bọc trong `apiHandler`. Handler này tự �
 ```tsx
 // src/lib/server/services/purchase.service.ts
 export const purchaseService = {
-  async purchaseTickets(userId: number, eventId: number, body: PurchaseBody, idempotencyKey?: string) {
+  async purchaseTickets(
+    userId: number,
+    eventId: number,
+    body: PurchaseBody,
+    idempotencyKey?: string,
+  ) {
     return await db.transaction(async (tx) => {
       // Idempotency check (INSERT ON CONFLICT)
       // 1. Validate user & event
@@ -1115,7 +1174,7 @@ import { requireCustomer } from '$lib/server/auth/guards';
 
 export const POST = apiHandler(async ({ request, params, locals }) => {
   const user = requireCustomer(locals); // Tự throw nếu chưa login
-  const body = await request.json();    // apiHandler tự bắt SyntaxError
+  const body = await request.json(); // apiHandler tự bắt SyntaxError
 
   const result = await purchaseService.purchaseTickets(user.id, Number(params.id), body);
 
@@ -1140,6 +1199,7 @@ const envSchema = z.object({
   SEAT_LOCK_DURATION: z.coerce.number().int().positive().default(600),
   MAX_CONCURRENT_USERS: z.coerce.number().int().positive().default(200),
   ACCESS_TOKEN_DURATION: z.coerce.number().int().positive().default(300),
+  CLOUDAMQP_URL: z.string().min(1, 'CLOUDAMQP_URL is required'),
 });
 
 // Parse & validate (fail fast in ALL environments)
